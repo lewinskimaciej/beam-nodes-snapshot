@@ -1,53 +1,60 @@
-// ---- CONFIG ----
 const SUBGRAPH_URL = "https://graph.onbeam.com/subgraphs/name/pos";
 const PAGE_SIZE = 1000;
 
-// If subgraph stores $BEAM as whole tokens, leave SCALE_BEAM = 1.
-// If it stores in smallest units (like wei), set SCALE_BEAM = 1e18 to convert to whole $BEAM.
+// If weights are already whole $BEAM, keep 1. If in smallest units, set to 1e18 (or your decimals).
 const SCALE_BEAM = 1;
 
-// ---- TYPES ----
+// ---------- Types ----------
 type Validation = {
+  id: string;
   initialWeight: string;
   owner: string;
-  status: string;
   unlocked: boolean;
   tokenIDs: string[];
 };
 
 type Delegation = {
+  id: string;
   weight: string;
   owner: string;
-  status: string;
   unlocked: boolean;
   endTime: string | null;
   tokenIDs: string[];
 };
 
-type Totals = {
-  beam: number;   // total $BEAM (scaled)
-  nodes: number;  // total Node NFTs
-};
+type Totals = { beam: number; nodes: number };
 
-// ---- GRAPHQL ----
-const VALIDATIONS_QUERY = `
-query ($first:Int!, $skip:Int!) {
-  validations(first: $first, skip: $skip, orderBy: startedAt, orderDirection: desc) {
+// ---------- GraphQL ----------
+const VALIDATIONS_QUERY_CURSOR = `
+query ($first:Int!, $afterId:String!, $block: Block_height) {
+  validations(
+    first: $first
+    where: { id_gt: $afterId }
+    orderBy: id
+    orderDirection: asc
+    block: $block
+  ) {
+    id
     initialWeight
     owner
-    status
     unlocked
     tokenIDs
   }
 }
 `;
 
-const DELEGATIONS_QUERY = `
-query ($first:Int!, $skip:Int!) {
-  delegations(first: $first, skip: $skip, orderBy: startedAt, orderDirection: desc) {
+const DELEGATIONS_QUERY_CURSOR = `
+query ($first:Int!, $afterId:String!, $block: Block_height) {
+  delegations(
+    first: $first
+    where: { id_gt: $afterId }
+    orderBy: id
+    orderDirection: asc
+    block: $block
+  ) {
+    id
     weight
     owner
-    status
     unlocked
     endTime
     tokenIDs
@@ -55,7 +62,30 @@ query ($first:Int!, $skip:Int!) {
 }
 `;
 
-// ---- HELPERS ----
+const META_QUERY = `
+query ($block: Block_height) {
+  _meta(block: $block) {
+    block { number hash }
+  }
+}
+`;
+
+// ---------- Helpers ----------
+function getBlockNumberFromArgs(): number | undefined {
+  const i = process.argv.indexOf("--block");
+  if (i > -1 && process.argv[i + 1]) {
+    const n = Number(process.argv[i + 1]);
+    if (!Number.isFinite(n)) throw new Error("Invalid --block value");
+    return n;
+  }
+  if (process.env.BLOCK_NUMBER) {
+    const n = Number(process.env.BLOCK_NUMBER);
+    if (!Number.isFinite(n)) throw new Error("Invalid BLOCK_NUMBER env");
+    return n;
+  }
+  return undefined;
+}
+
 async function graphRequest<T>(query: string, variables: Record<string, any>): Promise<T> {
   const res = await fetch(SUBGRAPH_URL, {
     method: "POST",
@@ -73,34 +103,50 @@ async function graphRequest<T>(query: string, variables: Record<string, any>): P
   return json.data as T;
 }
 
-async function fetchAllValidations(): Promise<Validation[]> {
+async function fetchMeta(blockNumber?: number): Promise<{ number: number; hash: string }> {
+  const vars: Record<string, any> = {};
+  if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // include only when defined
+  const data = await graphRequest<{ _meta: { block: { number: number; hash: string } } }>(
+    META_QUERY,
+    vars
+  );
+  return data._meta.block;
+}
+
+async function fetchAllValidations(blockNumber?: number): Promise<Validation[]> {
   const out: Validation[] = [];
-  let skip = 0;
+  let afterId = "";
   while (true) {
-    const data = await graphRequest<{ validations: Validation[] }>(VALIDATIONS_QUERY, {
-      first: PAGE_SIZE,
-      skip,
-    });
+    const vars: Record<string, any> = { first: PAGE_SIZE, afterId };
+    if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // omit otherwise
+    const data = await graphRequest<{ validations: Validation[] }>(
+      VALIDATIONS_QUERY_CURSOR,
+      vars
+    );
     const batch = data.validations ?? [];
+    if (batch.length === 0) break;
     out.push(...batch);
+    afterId = batch[batch.length - 1].id;
     if (batch.length < PAGE_SIZE) break;
-    skip += PAGE_SIZE;
   }
   return out;
 }
 
-async function fetchAllDelegations(): Promise<Delegation[]> {
+async function fetchAllDelegations(blockNumber?: number): Promise<Delegation[]> {
   const out: Delegation[] = [];
-  let skip = 0;
+  let afterId = "";
   while (true) {
-    const data = await graphRequest<{ delegations: Delegation[] }>(DELEGATIONS_QUERY, {
-      first: PAGE_SIZE,
-      skip,
-    });
+    const vars: Record<string, any> = { first: PAGE_SIZE, afterId };
+    if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // omit otherwise
+    const data = await graphRequest<{ delegations: Delegation[] }>(
+      DELEGATIONS_QUERY_CURSOR,
+      vars
+    );
     const batch = data.delegations ?? [];
+    if (batch.length === 0) break;
     out.push(...batch);
+    afterId = batch[batch.length - 1].id;
     if (batch.length < PAGE_SIZE) break;
-    skip += PAGE_SIZE;
   }
   return out;
 }
@@ -111,15 +157,9 @@ function toNum(x: string | number | bigint): number {
   return Number(x);
 }
 
-function formatTimestampForFilename(date = new Date()): string {
-  const pad = (n: number) => n.toString().padStart(2, "0");
-  const yyyy = date.getFullYear();
-  const mm = pad(date.getMonth() + 1);
-  const dd = pad(date.getDate());
-  const hh = pad(date.getHours());
-  const mi = pad(date.getMinutes());
-  const ss = pad(date.getSeconds());
-  return `${yyyy}-${mm}-${dd}-${hh}-${mi}-${ss}`;
+function tsForFilename(d = new Date()): string {
+  const p = (n: number) => n.toString().padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
 }
 
 function computeTier(beam: number, nodes: number): number {
@@ -130,17 +170,26 @@ function computeTier(beam: number, nodes: number): number {
   return 0;
 }
 
-// ---- MAIN ----
+// ---------- Main ----------
 async function main() {
-  console.log("Fetching validations...");
-  const validations = await fetchAllValidations();
+  const blockNumber = getBlockNumberFromArgs();
 
-  console.log("Fetching delegations...");
-  const delegations = await fetchAllDelegations();
+  // Print effective snapshot point
+  const meta = await fetchMeta(blockNumber);
+  console.log(
+    blockNumber !== undefined
+      ? `Snapshotting at block ${meta.number} (hash ${meta.hash})`
+      : `Snapshotting at latest block ${meta.number} (hash ${meta.hash})`
+  );
 
-  // Aggregate per owner only those still locked (unlocked === false)
+  console.log("Fetching validations (cursor)...");
+  const validations = await fetchAllValidations(blockNumber);
+
+  console.log("Fetching delegations (cursor)...");
+  const delegations = await fetchAllDelegations(blockNumber);
+
+  // Aggregate locked positions only
   const perWallet = new Map<string, Totals>();
-
   const add = (owner: string, beamAdd: number, nodeAdd: number) => {
     const curr = perWallet.get(owner) ?? { beam: 0, nodes: 0 };
     curr.beam += beamAdd;
@@ -148,68 +197,50 @@ async function main() {
     perWallet.set(owner, curr);
   };
 
-  // Include:
-  // - Active validations/delegations OR Removed but still locked (unlocked === false).
-  // - Exclude anything already unlocked.
   for (const v of validations) {
     if (!v.unlocked) {
-      const beam = toNum(v.initialWeight) / SCALE_BEAM;
-      const nodes = v.tokenIDs?.length ?? 0;
-      add(v.owner, beam, nodes);
+      add(v.owner, toNum(v.initialWeight) / SCALE_BEAM, v.tokenIDs?.length ?? 0);
     }
   }
 
   for (const d of delegations) {
     if (!d.unlocked) {
-      const beam = toNum(d.weight) / SCALE_BEAM;
-      const nodes = d.tokenIDs?.length ?? 0;
-      add(d.owner, beam, nodes);
+      add(d.owner, toNum(d.weight) / SCALE_BEAM, d.tokenIDs?.length ?? 0);
     }
   }
 
-  // Prepare rows
-  const rows = Array.from(perWallet.entries()).map(([owner, { beam, nodes }]) => {
-    const tier = computeTier(beam, nodes);
-    return { owner, beam, nodes, tier };
-  });
+  const rows = Array.from(perWallet.entries()).map(([owner, { beam, nodes }]) => ({
+    owner,
+    beam,
+    nodes,
+    tier: computeTier(beam, nodes),
+  }));
 
-  // Sort (optional): by tier desc, then beam desc, then nodes desc
+  // Sort: tier desc, then $BEAM desc, then NFTs desc
   rows.sort((a, b) => b.tier - a.tier || b.beam - a.beam || b.nodes - a.nodes);
 
-  // Console output summary
-  const tierCounts = rows.reduce(
-    (acc, r) => {
-      acc[r.tier] = (acc[r.tier] ?? 0) + 1;
-      return acc;
-    },
-    {} as Record<number, number>
-  );
-
+  // Console summary
+  const tierCounts = rows.reduce<Record<number, number>>((acc, r) => {
+    acc[r.tier] = (acc[r.tier] ?? 0) + 1;
+    return acc;
+  }, {});
   console.log("\n=== Snapshot Summary (locked stakes only) ===");
+  if (blockNumber !== undefined) console.log(`As of block: ${blockNumber}`);
   console.log(`Total wallets: ${rows.length}`);
-  console.log(
-    `Tier counts: ` +
-      [4, 3, 2, 1, 0]
-        .map((t) => `T${t}: ${tierCounts[t] ?? 0}`)
-        .join(" | ")
-  );
+  console.log(`Tier counts: ${[4, 3, 2, 1, 0].map(t => `T${t}: ${tierCounts[t] ?? 0}`).join(" | ")}`);
   console.log("\nTop 10 by tier then $BEAM:");
   for (const r of rows.slice(0, 10)) {
-    console.log(
-      `- ${r.owner} | $BEAM=${r.beam} | NFTs=${r.nodes} | Tier=${r.tier}`
-    );
+    console.log(`- ${r.owner} | $BEAM=${r.beam} | NFTs=${r.nodes} | Tier=${r.tier}`);
   }
 
-  // Write CSV
-  const filename = `${formatTimestampForFilename()}.csv`;
+  // CSV output
+  const filename = `${tsForFilename()}.csv`;
   const header = "owner,beam,node_nfts,tier";
-  const csvLines = rows.map((r) => `${r.owner},${r.beam},${r.nodes},${r.tier}`);
-  const csv = [header, ...csvLines].join("\n");
+  const lines = rows.map(r => `${r.owner},${r.beam},${r.nodes},${r.tier}`);
+  const csv = [header, ...lines].join("\n");
 
-  // Use fs only when running in Node
   const fs = await import("node:fs/promises");
   await fs.writeFile(filename, csv, "utf8");
-
   console.log(`\nCSV written: ${filename}`);
 }
 
