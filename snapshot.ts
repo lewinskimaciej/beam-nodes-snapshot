@@ -1,165 +1,22 @@
-const SUBGRAPH_URL = "https://graph.onbeam.com/subgraphs/name/pos";
-const PAGE_SIZE = 1000;
+import {
+  getBlockNumberFromArgs,
+  fetchMeta,
+  fetchAllValidations,
+  fetchAllDelegations,
+  tsForFilename,
+  Validation,
+  Delegation,
+} from "./common";
 
 // If weights are already whole $BEAM, keep 1. If in smallest units, set to 1e18 (or your decimals).
 const SCALE_BEAM = 1;
 
-// ---------- Types ----------
-type Validation = {
-  id: string;
-  initialWeight: string;
-  owner: string;
-  unlocked: boolean;
-  tokenIDs: string[];
-};
-
-type Delegation = {
-  id: string;
-  weight: string;
-  owner: string;
-  unlocked: boolean;
-  endTime: string | null;
-  tokenIDs: string[];
-};
-
 type Totals = { beam: number; nodes: number };
-
-// ---------- GraphQL ----------
-const VALIDATIONS_QUERY_CURSOR = `
-query ($first:Int!, $afterId:String!, $block: Block_height) {
-  validations(
-    first: $first
-    where: { id_gt: $afterId }
-    orderBy: id
-    orderDirection: asc
-    block: $block
-  ) {
-    id
-    initialWeight
-    owner
-    unlocked
-    tokenIDs
-  }
-}
-`;
-
-const DELEGATIONS_QUERY_CURSOR = `
-query ($first:Int!, $afterId:String!, $block: Block_height) {
-  delegations(
-    first: $first
-    where: { id_gt: $afterId }
-    orderBy: id
-    orderDirection: asc
-    block: $block
-  ) {
-    id
-    weight
-    owner
-    unlocked
-    endTime
-    tokenIDs
-  }
-}
-`;
-
-const META_QUERY = `
-query ($block: Block_height) {
-  _meta(block: $block) {
-    block { number hash }
-  }
-}
-`;
-
-// ---------- Helpers ----------
-function getBlockNumberFromArgs(): number | undefined {
-  const i = process.argv.indexOf("--block");
-  if (i > -1 && process.argv[i + 1]) {
-    const n = Number(process.argv[i + 1]);
-    if (!Number.isFinite(n)) throw new Error("Invalid --block value");
-    return n;
-  }
-  if (process.env.BLOCK_NUMBER) {
-    const n = Number(process.env.BLOCK_NUMBER);
-    if (!Number.isFinite(n)) throw new Error("Invalid BLOCK_NUMBER env");
-    return n;
-  }
-  return undefined;
-}
-
-async function graphRequest<T>(query: string, variables: Record<string, any>): Promise<T> {
-  const res = await fetch(SUBGRAPH_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, variables }),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Graph request failed: ${res.status} ${res.statusText} – ${text}`);
-  }
-  const json = await res.json();
-  if (json.errors) {
-    throw new Error(`GraphQL error: ${JSON.stringify(json.errors)}`);
-  }
-  return json.data as T;
-}
-
-async function fetchMeta(blockNumber?: number): Promise<{ number: number; hash: string }> {
-  const vars: Record<string, any> = {};
-  if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // include only when defined
-  const data = await graphRequest<{ _meta: { block: { number: number; hash: string } } }>(
-    META_QUERY,
-    vars
-  );
-  return data._meta.block;
-}
-
-async function fetchAllValidations(blockNumber?: number): Promise<Validation[]> {
-  const out: Validation[] = [];
-  let afterId = "";
-  while (true) {
-    const vars: Record<string, any> = { first: PAGE_SIZE, afterId };
-    if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // omit otherwise
-    const data = await graphRequest<{ validations: Validation[] }>(
-      VALIDATIONS_QUERY_CURSOR,
-      vars
-    );
-    const batch = data.validations ?? [];
-    if (batch.length === 0) break;
-    out.push(...batch);
-    afterId = batch[batch.length - 1].id;
-    if (batch.length < PAGE_SIZE) break;
-  }
-  return out;
-}
-
-async function fetchAllDelegations(blockNumber?: number): Promise<Delegation[]> {
-  const out: Delegation[] = [];
-  let afterId = "";
-  while (true) {
-    const vars: Record<string, any> = { first: PAGE_SIZE, afterId };
-    if (typeof blockNumber === "number") vars.block = { number: blockNumber }; // omit otherwise
-    const data = await graphRequest<{ delegations: Delegation[] }>(
-      DELEGATIONS_QUERY_CURSOR,
-      vars
-    );
-    const batch = data.delegations ?? [];
-    if (batch.length === 0) break;
-    out.push(...batch);
-    afterId = batch[batch.length - 1].id;
-    if (batch.length < PAGE_SIZE) break;
-  }
-  return out;
-}
 
 function toNum(x: string | number | bigint): number {
   if (typeof x === "number") return x;
   if (typeof x === "bigint") return Number(x);
   return Number(x);
-}
-
-function tsForFilename(d = new Date()): string {
-  const p = (n: number) => n.toString().padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
 }
 
 function computeTier(beam: number, nodes: number): number {
@@ -189,27 +46,30 @@ async function main() {
   const delegations = await fetchAllDelegations(blockNumber);
 
   // Aggregate locked positions only
-  const perWallet = new Map<string, Totals>();
-  const add = (owner: string, beamAdd: number, nodeAdd: number) => {
-    const curr = perWallet.get(owner) ?? { beam: 0, nodes: 0 };
-    curr.beam += beamAdd;
-    curr.nodes += nodeAdd;
-    perWallet.set(owner, curr);
-  };
+  const beamAndNodesPerWallet = new Map<string, Totals>();
+    const add = (owner: string, beamAdd: number, nodeAdd: number) => {
+        const curr = beamAndNodesPerWallet.get(owner) ?? { beam: 0, nodes: 0 };
+        if (nodeAdd === 0) {
+            // if we add a node, weight is set to 1M and we don't want that as Balance, so add only entries with 0 nodes
+            curr.beam += beamAdd;
+        }
+        curr.nodes += nodeAdd;
+        beamAndNodesPerWallet.set(owner, curr);
+    };
 
   for (const v of validations) {
     if (!v.unlocked) {
-      add(v.owner, toNum(v.initialWeight) / SCALE_BEAM, v.tokenIDs?.length ?? 0);
+        add(v.owner, toNum(v.initialWeight) / SCALE_BEAM, v.tokenIDs?.length ?? 0);
     }
   }
 
   for (const d of delegations) {
     if (!d.unlocked) {
-      add(d.owner, toNum(d.weight) / SCALE_BEAM, d.tokenIDs?.length ?? 0);
+        add(d.owner, toNum(d.weight) / SCALE_BEAM, d.tokenIDs?.length ?? 0);
     }
   }
 
-  const rows = Array.from(perWallet.entries()).map(([owner, { beam, nodes }]) => ({
+  const rows = Array.from(beamAndNodesPerWallet.entries()).map(([owner, { beam, nodes }]) => ({
     owner,
     beam,
     nodes,
